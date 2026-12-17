@@ -1,4 +1,4 @@
--- Validate Bronze ingestion results
+ -- Validate Bronze ingestion results
 
 SELECT
     'products' AS table_name,
