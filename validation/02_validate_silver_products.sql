@@ -1,95 +1,74 @@
--- Validate silver products transformations results
--- Test 1: Record reconciliation
--- Expected results: 199, 196, 3, 194
+USE CATALOG business_lakehouse;
+USE SCHEMA silver;
+
+-- 1. Record count monitoring
 
 SELECT 'products_cleaned' AS table_name, COUNT(*) AS row_count
-FROM business_lakehouse.silver.products_cleaned
+FROM products_cleaned
 
 UNION ALL
 
 SELECT 'products_changes', COUNT(*)
-FROM business_lakehouse.silver.products_changes
+FROM products_changes
 
 UNION ALL
 
 SELECT 'products_quarantine', COUNT(*)
-FROM business_lakehouse.silver.products_quarantine
+FROM products_quarantine
 
 UNION ALL
 
 SELECT 'products', COUNT(*)
-FROM business_lakehouse.silver.products;
+FROM products;
 
 
--- Test 2: Target table schema
+-- 2. Record reconciliation
 
-DESCRIBE TABLE business_lakehouse.silver.products;
-
-
--- Test 3: Business key uniqueness
--- Expected result: 0 rows
-
-SELECT
-    product_id,
-    COUNT(*) AS record_count
-FROM business_lakehouse.silver.products
-GROUP BY product_id
-HAVING COUNT(*) > 1;
+SELECT ASSERT_TRUE(
+    (SELECT COUNT(*) FROM products_cleaned) =
+    (SELECT COUNT(*) FROM products_changes) +
+    (SELECT COUNT(*) FROM products_quarantine),
+    'Products validation failed: record reconciliation'
+);
 
 
--- Test 4: Business key validity
--- Expected result: 0 rows
+-- 3. Business key uniqueness
 
-SELECT *
-FROM business_lakehouse.silver.products
-WHERE product_id IS NULL
-   OR product_id <= 0;
-
-
--- Test 5: Price validity
--- Expected result: 0 rows
-
-SELECT *
-FROM business_lakehouse.silver.products
-WHERE price IS NULL
-   OR price < 0;
+SELECT ASSERT_TRUE(
+    COUNT(*) = COUNT(DISTINCT product_id),
+    'Products validation failed: duplicate or null product IDs'
+)
+FROM products;
 
 
--- Test 6: CDC sequencing column completeness
--- Expected result: 0 rows
+-- 4. Target table data quality
 
-SELECT *
-FROM business_lakehouse.silver.products
-WHERE updated_at IS NULL
-   OR _ingested_at IS NULL;
-
-
--- Test 7: Brand completeness monitoring
-
-SELECT
-    COUNT(*) AS total_products,
-    SUM(CASE WHEN brand IS NULL THEN 1 ELSE 0 END) AS missing_brand
-FROM business_lakehouse.silver.products_changes;
-
-
--- Test 8: Quarantine inspection
--- Expected result: 3 rows
-
-SELECT *
-FROM business_lakehouse.silver.products_quarantine;
+SELECT ASSERT_TRUE(
+    COUNT_IF(
+        product_id IS NULL
+        OR product_id <= 0
+        OR price IS NULL
+        OR price < 0
+        OR updated_at IS NULL
+        OR _ingested_at IS NULL
+    ) = 0,
+    'Products validation failed: invalid target records'
+)
+FROM products;
 
 
--- Test 9: Business key completeness
--- Expected result: 0 rows
+-- 5. Business key completeness
 
-SELECT DISTINCT c.product_id
-FROM business_lakehouse.silver.products_changes AS c
-LEFT ANTI JOIN business_lakehouse.silver.products AS p
+SELECT ASSERT_TRUE(
+    COUNT(*) = 0,
+    'Products validation failed: missing business keys'
+)
+FROM products_changes AS c
+LEFT ANTI JOIN products AS p
     ON c.product_id = p.product_id;
 
 
--- Test 10: SCD Type 1 latest version validation
--- Expected result: 0 rows
+-- 6. SCD Type 1 latest version validation
 
 WITH ranked_products AS (
     SELECT
@@ -100,16 +79,14 @@ WITH ranked_products AS (
             PARTITION BY product_id
             ORDER BY updated_at DESC, _ingested_at DESC
         ) AS rn
-    FROM business_lakehouse.silver.products_changes
+    FROM products_changes
 )
 
-SELECT
-    p.product_id,
-    p.updated_at AS actual_updated_at,
-    r.updated_at AS expected_updated_at,
-    p._ingested_at AS actual_ingested_at,
-    r._ingested_at AS expected_ingested_at
-FROM business_lakehouse.silver.products AS p
+SELECT ASSERT_TRUE(
+    COUNT(*) = 0,
+    'Products validation failed: incorrect SCD Type 1 version'
+)
+FROM products AS p
 INNER JOIN ranked_products AS r
     ON p.product_id = r.product_id
 WHERE r.rn = 1
@@ -119,24 +96,9 @@ WHERE r.rn = 1
   );
 
 
--- Test 11: Updated product inspection
+-- 7. Brand completeness monitoring
 
 SELECT
-    product_id,
-    sku,
-    price,
-    updated_at,
-    brand
-FROM business_lakehouse.silver.products
-ORDER BY product_id
-LIMIT 10;
-
-
--- Test 12: Idempotency
--- Run the pipeline again without new source data.
--- Expected results: 194 total records, 194 unique products.
-
-SELECT
-    COUNT(*) AS total_records,
-    COUNT(DISTINCT product_id) AS unique_products
-FROM business_lakehouse.silver.products;
+    COUNT(*) AS total_products,
+    COUNT_IF(brand IS NULL) AS missing_brand
+FROM products;

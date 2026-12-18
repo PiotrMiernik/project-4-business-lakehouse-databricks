@@ -1,0 +1,32 @@
+name: 'business_lakehouse_gold'
+version: '1.0.0'
+config-version: 2
+
+profile: 'business_lakehouse_gold'
+
+# Project directories
+model-paths: ["models"]
+analysis-paths: ["analyses"]
+test-paths: ["tests"]
+seed-paths: ["seeds"]
+macro-paths: ["macros"]
+snapshot-paths: ["snapshots"]
+
+# Generated artifacts
+target-path: "target"
+
+clean-targets:
+  - "target"
+  - "dbt_packages"
+
+# Model configuration
+models:
+  business_lakehouse_gold:
+    staging:
+      +materialized: view
+
+    intermediate:
+      +materialized: view
+
+    marts:
+      +materialized: table

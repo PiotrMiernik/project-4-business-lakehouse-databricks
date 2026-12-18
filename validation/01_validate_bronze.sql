@@ -1,47 +1,77 @@
- -- Validate Bronze ingestion results
+USE CATALOG business_lakehouse;
+USE SCHEMA bronze;
+
+-- 1. Ingestion monitoring
+
+CREATE OR REPLACE TEMP VIEW bronze_validation_metrics AS
 
 SELECT
     'products' AS table_name,
     COUNT(*) AS row_count,
-    SUM(size(products)) AS source_records,
+    SUM(SIZE(products)) AS source_records,
     COUNT_IF(_source_file IS NULL) AS missing_source_file,
-    COUNT_IF(_ingested_at IS NULL) AS missing_ingestion_time
-FROM business_lakehouse.bronze.products
+    COUNT_IF(_ingested_at IS NULL) AS missing_ingestion_time,
+    COUNT_IF(_rescued_data IS NOT NULL) AS rescued_records
+FROM products_streaming
 
 UNION ALL
 
 SELECT
     'users',
     COUNT(*),
-    SUM(size(users)),
+    SUM(SIZE(users)),
     COUNT_IF(_source_file IS NULL),
-    COUNT_IF(_ingested_at IS NULL)
-FROM business_lakehouse.bronze.users
+    COUNT_IF(_ingested_at IS NULL),
+    COUNT_IF(_rescued_data IS NOT NULL)
+FROM users_streaming
 
 UNION ALL
 
 SELECT
     'orders',
     COUNT(*),
-    SUM(size(orders)),
+    SUM(SIZE(orders)),
     COUNT_IF(_source_file IS NULL),
-    COUNT_IF(_ingested_at IS NULL)
-FROM business_lakehouse.bronze.orders
+    COUNT_IF(_ingested_at IS NULL),
+    COUNT_IF(_rescued_data IS NOT NULL)
+FROM orders_streaming
 
 UNION ALL
 
 SELECT
     'exchange_rates',
     COUNT(*),
-    SUM(size(Cube)),
+    SUM(SIZE(Cube)),
     COUNT_IF(_source_file IS NULL),
-    COUNT_IF(_ingested_at IS NULL)
-FROM business_lakehouse.bronze.exchange_rates;
+    COUNT_IF(_ingested_at IS NULL),
+    COUNT_IF(_rescued_data IS NOT NULL)
+FROM exchange_rates_streaming;
 
-DESCRIBE DETAIL business_lakehouse.bronze.products;
-DESCRIBE DETAIL business_lakehouse.bronze.users;
-DESCRIBE DETAIL business_lakehouse.bronze.orders;
 
-DESCRIBE HISTORY business_lakehouse.bronze.orders;
-DESCRIBE HISTORY business_lakehouse.bronze.users;
-DESCRIBE HISTORY business_lakehouse.bronze.products;
+-- 2. Display ingestion metrics
+
+SELECT *
+FROM bronze_validation_metrics;
+
+
+-- 3. Critical data quality checks
+
+SELECT ASSERT_TRUE(
+    COUNT_IF(row_count = 0) = 0,
+    'Bronze validation failed: empty tables'
+)
+FROM bronze_validation_metrics;
+
+
+SELECT ASSERT_TRUE(
+    SUM(missing_source_file) = 0,
+    'Bronze validation failed: missing source files'
+)
+FROM bronze_validation_metrics;
+
+
+SELECT ASSERT_TRUE(
+    SUM(missing_ingestion_time) = 0,
+    'Bronze validation failed: missing ingestion timestamps'
+)
+FROM bronze_validation_metrics;

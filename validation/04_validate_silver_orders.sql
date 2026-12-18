@@ -1,196 +1,99 @@
--- Validate silver orders transformations results
+USE CATALOG business_lakehouse;
+USE SCHEMA silver;
 
--- 1. RECORD COUNTS
-SELECT 'bronze_monthly_records' AS dataset, COUNT(*) AS record_count
-FROM business_lakehouse.bronze.orders_streaming
+-- 1. Record count monitoring
 
-UNION ALL
-
-SELECT 'bronze_declared_orders', SUM(total)
-FROM business_lakehouse.bronze.orders_streaming
-
-UNION ALL
-
-SELECT 'bronze_actual_orders', SUM(SIZE(orders))
+SELECT 'bronze_orders' AS table_name, SUM(SIZE(orders)) AS row_count
 FROM business_lakehouse.bronze.orders_streaming
 
 UNION ALL
 
 SELECT 'orders_cleaned', COUNT(*)
-FROM business_lakehouse.silver.orders_cleaned
+FROM orders_cleaned
 
 UNION ALL
 
 SELECT 'orders_quarantine', COUNT(*)
-FROM business_lakehouse.silver.orders_quarantine
+FROM orders_quarantine
 
 UNION ALL
 
 SELECT 'orders', COUNT(*)
-FROM business_lakehouse.silver.orders
+FROM orders
 
 UNION ALL
 
 SELECT 'order_items', COUNT(*)
-FROM business_lakehouse.silver.order_items;
-
--- 2. MONTHLY DATA COMPLETENESS
--- Expected: difference = 0 for each monthly record.
-SELECT
-    year,
-    month,
-    total AS declared_orders,
-    SIZE(orders) AS actual_orders,
-    total - SIZE(orders) AS difference,
-    _source_file
-FROM business_lakehouse.bronze.orders_streaming
-ORDER BY year, month;
+FROM order_items;
 
 
--- Check missing or empty order arrays.
--- Expected: 0.
+-- 2. Monthly data completeness
 
-SELECT
-    COUNT(*) AS invalid_monthly_records
-FROM business_lakehouse.bronze.orders_streaming
-WHERE orders IS NULL
-   OR SIZE(orders) = 0
-   OR total IS NULL;
-
-
--- Check rescued data.
--- Expected: 0.
-
-SELECT
-    COUNT(*) AS records_with_rescued_data
-FROM business_lakehouse.bronze.orders_streaming
-WHERE _rescued_data IS NOT NULL;
-
-
--- 3. RECORD RECONCILIATION
--- Expected:
--- Bronze actual orders = cleaned orders
--- Cleaned orders = valid orders + quarantined orders
-WITH counts AS (
-    SELECT
-        (SELECT SUM(SIZE(orders))
-         FROM business_lakehouse.bronze.orders_streaming)
-            AS bronze_count,
-
-        (SELECT COUNT(*)
-         FROM business_lakehouse.silver.orders_cleaned)
-            AS cleaned_count,
-
-        (SELECT COUNT(*)
-         FROM business_lakehouse.silver.orders)
-            AS valid_count,
-
-        (SELECT COUNT(*)
-         FROM business_lakehouse.silver.orders_quarantine)
-            AS quarantine_count
+SELECT ASSERT_TRUE(
+    COUNT_IF(
+        orders IS NULL
+        OR SIZE(orders) = 0
+        OR total IS NULL
+        OR total <> SIZE(orders)
+    ) = 0,
+    'Orders validation failed: incomplete monthly source data'
 )
-
-SELECT
-    *,
-    bronze_count - cleaned_count
-        AS bronze_silver_difference,
-
-    cleaned_count - valid_count - quarantine_count
-        AS classification_difference,
-
-    bronze_count = cleaned_count
-        AS bronze_silver_reconciliation_passed,
-
-    cleaned_count = valid_count + quarantine_count
-        AS classification_reconciliation_passed
-FROM counts;
+FROM business_lakehouse.bronze.orders_streaming;
 
 
--- 4. QUARANTINE ANALYSIS
--- Inspect quarantined orders.
-SELECT *
-FROM business_lakehouse.silver.orders_quarantine
-LIMIT 20;
+-- 3. Record reconciliation
+
+SELECT ASSERT_TRUE(
+    (SELECT SUM(SIZE(orders))
+     FROM business_lakehouse.bronze.orders_streaming) =
+    (SELECT COUNT(*) FROM orders_cleaned),
+    'Orders validation failed: Bronze-Silver reconciliation'
+);
+
+SELECT ASSERT_TRUE(
+    (SELECT COUNT(*) FROM orders_cleaned) =
+    (SELECT COUNT(*) FROM orders) +
+    (SELECT COUNT(*) FROM orders_quarantine),
+    'Orders validation failed: classification reconciliation'
+);
 
 
--- Count violations by data quality rule.
+-- 4. Business key uniqueness
 
-SELECT
-    quality_error,
-    COUNT(*) AS violation_count
-FROM business_lakehouse.silver.orders_quarantine
-LATERAL VIEW EXPLODE(_quality_errors) errors AS quality_error
-GROUP BY quality_error
-ORDER BY violation_count DESC;
-
-
--- Calculate quarantine rate.
-
-WITH counts AS (
-    SELECT
-        (SELECT COUNT(*)
-         FROM business_lakehouse.silver.orders_cleaned)
-            AS total_orders,
-
-        (SELECT COUNT(*)
-         FROM business_lakehouse.silver.orders_quarantine)
-            AS quarantined_orders
+SELECT ASSERT_TRUE(
+    COUNT(*) = COUNT(DISTINCT order_id),
+    'Orders validation failed: duplicate or null order IDs'
 )
+FROM orders;
 
-SELECT
-    total_orders,
-    quarantined_orders,
-    ROUND(
-        TRY_DIVIDE(quarantined_orders, total_orders) * 100,
-        4
-    ) AS quarantine_rate_pct
-FROM counts;
+SELECT ASSERT_TRUE(
+    COUNT(*) = COUNT(DISTINCT order_id, item_position),
+    'Orders validation failed: duplicate or null order item keys'
+)
+FROM order_items;
 
 
--- 5. BUSINESS KEY UNIQUENESS
--- Expected: no records returned.
--- Duplicate order IDs.
-SELECT
-    order_id,
-    COUNT(*) AS record_count
-FROM business_lakehouse.silver.orders
-GROUP BY order_id
-HAVING COUNT(*) > 1;
+-- 5. Order and item referential integrity
 
-
--- Duplicate composite keys in order_items.
-
-SELECT
-    order_id,
-    item_position,
-    COUNT(*) AS record_count
-FROM business_lakehouse.silver.order_items
-GROUP BY order_id, item_position
-HAVING COUNT(*) > 1;
-
-
--- 6. ORDER AND ITEM REFERENTIAL INTEGRITY
--- Expected: all counters = 0.
--- Order items without corresponding order headers.
-SELECT
-    COUNT(*) AS orphan_order_items
-FROM business_lakehouse.silver.order_items AS i
-LEFT ANTI JOIN business_lakehouse.silver.orders AS o
+SELECT ASSERT_TRUE(
+    COUNT(*) = 0,
+    'Orders validation failed: orphan order items'
+)
+FROM order_items AS i
+LEFT ANTI JOIN orders AS o
     ON i.order_id = o.order_id;
 
-
--- Orders without corresponding order items.
-
-SELECT
-    COUNT(*) AS orders_without_items
-FROM business_lakehouse.silver.orders AS o
-LEFT ANTI JOIN business_lakehouse.silver.order_items AS i
+SELECT ASSERT_TRUE(
+    COUNT(*) = 0,
+    'Orders validation failed: orders without items'
+)
+FROM orders AS o
+LEFT ANTI JOIN order_items AS i
     ON o.order_id = i.order_id;
 
 
--- 7. BUSINESS AND FINANCIAL CONSISTENCY
--- Expected: all mismatch counters = 0.
--- Financial comparison tolerance: 0.01 currency units.
+-- 6. Business and financial consistency
+
 WITH item_aggregations AS (
     SELECT
         order_id,
@@ -198,130 +101,67 @@ WITH item_aggregations AS (
         SUM(quantity) AS calculated_total_quantity,
         SUM(total) AS calculated_total,
         SUM(discounted_total) AS calculated_discounted_total
-    FROM business_lakehouse.silver.order_items
+    FROM order_items
     GROUP BY order_id
 )
 
-SELECT
-    COUNT(*) AS checked_orders,
-
+SELECT ASSERT_TRUE(
     COUNT_IF(
-        o.total_products <> i.calculated_total_products
-    ) AS product_count_mismatches,
-
-    COUNT_IF(
-        o.total_quantity <> i.calculated_total_quantity
-    ) AS quantity_mismatches,
-
-    COUNT_IF(
-        ABS(o.total - i.calculated_total) > 0.01
-    ) AS total_mismatches,
-
-    COUNT_IF(
-        ABS(
-            o.discounted_total - i.calculated_discounted_total
-        ) > 0.01
-    ) AS discounted_total_mismatches
-
-FROM business_lakehouse.silver.orders AS o
+        NOT (o.total_products <=> i.calculated_total_products)
+        OR NOT (o.total_quantity <=> i.calculated_total_quantity)
+        OR o.total IS NULL
+        OR i.calculated_total IS NULL
+        OR o.discounted_total IS NULL
+        OR i.calculated_discounted_total IS NULL
+        OR ABS(o.total - i.calculated_total) > 0.01
+        OR ABS(o.discounted_total - i.calculated_discounted_total) > 0.01
+    ) = 0,
+    'Orders validation failed: financial or quantity inconsistency'
+)
+FROM orders AS o
 INNER JOIN item_aggregations AS i
     ON o.order_id = i.order_id;
 
 
--- Validate total item count against order headers.
+-- 7. Cross-entity referential integrity
 
-WITH counts AS (
-    SELECT
-        (SELECT SUM(total_products)
-         FROM business_lakehouse.silver.orders)
-            AS declared_items,
-
-        (SELECT COUNT(*)
-         FROM business_lakehouse.silver.order_items)
-            AS actual_items
+SELECT ASSERT_TRUE(
+    COUNT(*) = 0,
+    'Orders validation failed: unknown customers'
 )
-
-SELECT
-    *,
-    declared_items - actual_items AS difference,
-    declared_items = actual_items AS validation_passed
-FROM counts;
-
-
--- 8. CROSS-ENTITY REFERENTIAL INTEGRITY
--- Expected: all counters = 0.
--- Orders referencing unknown customers.
--- DISTINCT is required to account for historical SCD Type 2
--- versions in the users table.
-SELECT
-    COUNT(*) AS orders_with_unknown_customers
-FROM business_lakehouse.silver.orders AS o
-LEFT ANTI JOIN (
-    SELECT DISTINCT user_id
-    FROM business_lakehouse.silver.users
-) AS u
+FROM orders AS o
+LEFT ANTI JOIN users AS u
     ON o.customer_id = u.user_id;
 
-
--- Order items referencing unknown products.
-
-SELECT
-    COUNT(*) AS items_with_unknown_products
-FROM business_lakehouse.silver.order_items AS i
-LEFT ANTI JOIN business_lakehouse.silver.products AS p
+SELECT ASSERT_TRUE(
+    COUNT(*) = 0,
+    'Orders validation failed: unknown products'
+)
+FROM order_items AS i
+LEFT ANTI JOIN products AS p
     ON i.product_id = p.product_id;
 
 
--- 9. BUSINESS DATA PROFILING
--- Order status distribution.
-SELECT
-    status,
-    COUNT(*) AS order_count
-FROM business_lakehouse.silver.orders
-GROUP BY status
-ORDER BY order_count DESC;
-
-
--- Currency distribution.
--- Monetary values must not be aggregated across currencies
--- without exchange rate conversion.
+-- 8. Quarantine monitoring
 
 SELECT
-    currency,
-    COUNT(*) AS order_count,
-    SUM(total) AS gross_order_value,
-    SUM(discounted_total) AS discounted_order_value
-FROM business_lakehouse.silver.orders
-GROUP BY currency
-ORDER BY order_count DESC;
+    quality_error,
+    COUNT(*) AS violation_count
+FROM orders_quarantine
+LATERAL VIEW EXPLODE(_quality_errors) errors AS quality_error
+GROUP BY quality_error
+ORDER BY violation_count DESC;
 
 
--- Order timestamp range.
-
-SELECT
-    MIN(order_timestamp) AS earliest_order,
-    MAX(order_timestamp) AS latest_order
-FROM business_lakehouse.silver.orders;
-
-
--- Monthly order distribution.
+-- 9. Quarantine rate monitoring
 
 SELECT
-    DATE_TRUNC('MONTH', order_timestamp) AS order_month,
-    COUNT(*) AS order_count,
-    SUM(total_quantity) AS total_quantity
-FROM business_lakehouse.silver.orders
-GROUP BY DATE_TRUNC('MONTH', order_timestamp)
-ORDER BY order_month;
-
-
--- Order size statistics.
-
-SELECT
-    MIN(total_products) AS min_products,
-    MAX(total_products) AS max_products,
-    ROUND(AVG(total_products), 2) AS avg_products,
-    MIN(total_quantity) AS min_quantity,
-    MAX(total_quantity) AS max_quantity,
-    ROUND(AVG(total_quantity), 2) AS avg_quantity
-FROM business_lakehouse.silver.orders;
+    (SELECT COUNT(*) FROM orders_cleaned) AS total_orders,
+    (SELECT COUNT(*) FROM orders_quarantine) AS quarantined_orders,
+    ROUND(
+        TRY_DIVIDE(
+            (SELECT COUNT(*) FROM orders_quarantine),
+            (SELECT COUNT(*) FROM orders_cleaned)
+        ) * 100,
+        4
+    ) AS quarantine_rate_pct;

@@ -1,4 +1,4 @@
-    from pyspark import pipelines as dp
+from pyspark import pipelines as dp
 from pyspark.sql.functions import current_timestamp, col
 
 SOURCE_PATH = (

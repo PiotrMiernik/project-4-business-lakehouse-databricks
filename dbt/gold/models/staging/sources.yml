@@ -1,0 +1,26 @@
+version: 2
+
+sources:
+  - name: silver
+    description: >
+      Validated and transformed business data produced by
+      Lakeflow Spark Declarative Pipelines.
+
+    database: business_lakehouse
+    schema: silver
+
+    tables:
+      - name: products
+        description: Current product master data.
+
+      - name: users
+        description: Current customer master data.
+
+      - name: orders
+        description: Validated order-level data.
+
+      - name: order_items
+        description: Validated order line items.
+
+      - name: exchange_rates
+        description: Validated currency exchange rates.

@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# dbt generated artifacts
+dbt/gold/target/
+dbt/gold/dbt_packages/
+dbt/gold/logs/
+
+# Credentials and connection configuration
+profiles.yml
+.user.yml
+.env
+.env.*
+
+# IDE
+.vscode/
+.idea/
+
+# Operating system files
+.DS_Store
+Thumbs.db

@@ -1,4 +1,7 @@
--- Validate silver users transformations results
+USE CATALOG business_lakehouse;
+USE SCHEMA silver;
+
+-- 1. Record count monitoring
 
 SELECT 'bronze_users' AS table_name, SUM(SIZE(users)) AS row_count
 FROM business_lakehouse.bronze.users_streaming
@@ -6,105 +9,122 @@ FROM business_lakehouse.bronze.users_streaming
 UNION ALL
 
 SELECT 'users_cleaned', COUNT(*)
-FROM business_lakehouse.silver.users_cleaned
+FROM users_cleaned
 
 UNION ALL
 
 SELECT 'users_changes', COUNT(*)
-FROM business_lakehouse.silver.users_changes
+FROM users_changes
 
 UNION ALL
 
 SELECT 'users_quarantine', COUNT(*)
-FROM business_lakehouse.silver.users_quarantine
+FROM users_quarantine
 
 UNION ALL
 
 SELECT 'users', COUNT(*)
-FROM business_lakehouse.silver.users;
+FROM users;
 
--- Data Quality
-SELECT
-    COUNT_IF(user_id IS NULL OR user_id <= 0)
-        AS invalid_user_ids,
 
-    COUNT_IF(birth_date > CAST(_ingested_at AS DATE))
-        AS invalid_birth_dates,
+-- 2. Target table data quality
 
-    COUNT_IF(_ingested_at IS NULL)
-        AS missing_ingestion_timestamps,
+SELECT ASSERT_TRUE(
+    COUNT_IF(
+        user_id IS NULL
+        OR user_id <= 0
+        OR birth_date > CAST(_ingested_at AS DATE)
+        OR _ingested_at IS NULL
+        OR __START_AT IS NULL
+    ) = 0,
+    'Users validation failed: invalid target records'
+)
+FROM users;
 
-    COUNT_IF(__START_AT IS NULL)
-        AS missing_start_timestamps
 
-FROM business_lakehouse.silver.users;
+-- 3. Composite key uniqueness
 
--- Composite Key Uniqueness
-SELECT
-    user_id,
-    __START_AT,
-    COUNT(*) AS record_count
+SELECT ASSERT_TRUE(
+    COUNT(*) = 0,
+    'Users validation failed: duplicate historical versions'
+)
+FROM (
+    SELECT user_id, __START_AT
+    FROM users
+    GROUP BY user_id, __START_AT
+    HAVING COUNT(*) > 1
+);
 
-FROM business_lakehouse.silver.users
 
-GROUP BY user_id, __START_AT
+-- 4. Active version uniqueness
 
-HAVING COUNT(*) > 1;
+SELECT ASSERT_TRUE(
+    COUNT(*) = 0,
+    'Users validation failed: multiple active versions'
+)
+FROM (
+    SELECT user_id
+    FROM users
+    WHERE __END_AT IS NULL
+    GROUP BY user_id
+    HAVING COUNT(*) > 1
+);
 
--- Active Version Uniqueness
-SELECT
-    user_id,
-    COUNT(*) AS active_versions
 
-FROM business_lakehouse.silver.users
+-- 5. Temporal validity
 
-WHERE __END_AT IS NULL
+SELECT ASSERT_TRUE(
+    COUNT_IF(
+        __END_AT IS NOT NULL
+        AND __END_AT <= __START_AT
+    ) = 0,
+    'Users validation failed: invalid validity periods'
+)
+FROM users;
 
-GROUP BY user_id
 
-HAVING COUNT(*) > 1;
+-- 6. Overlapping historical versions
 
--- Temporal Vlidity
-SELECT
-    user_id,
-    __START_AT,
-    __END_AT
-
-FROM business_lakehouse.silver.users
-
-WHERE __END_AT IS NOT NULL
-  AND __END_AT <= __START_AT;
-
--- Overlapping Historical Versions
 WITH user_versions AS (
-
     SELECT
         user_id,
         __START_AT,
         __END_AT,
-
         LEAD(__START_AT) OVER (
             PARTITION BY user_id
             ORDER BY __START_AT
         ) AS next_start_at
-
-    FROM business_lakehouse.silver.users
+    FROM users
 )
 
-SELECT *
-
+SELECT ASSERT_TRUE(
+    COUNT(*) = 0,
+    'Users validation failed: overlapping historical versions'
+)
 FROM user_versions
-
 WHERE next_start_at IS NOT NULL
   AND (
       __END_AT IS NULL
       OR __END_AT > next_start_at
   );
 
-  -- Busieness Key Completeness
-SELECT DISTINCT c.user_id
 
-FROM business_lakehouse.silver.users_changes AS c
+-- 7. Business key completeness
 
-LEFT ANTI JOIN business_lakehouse.silver.users AS u
+SELECT ASSERT_TRUE(
+    COUNT(*) = 0,
+    'Users validation failed: missing business keys'
+)
+FROM users_changes AS c
+LEFT ANTI JOIN users AS u
     ON c.user_id = u.user_id;
+
+
+-- 8. SCD Type 2 monitoring
+
+SELECT
+    COUNT(*) AS total_versions,
+    COUNT(DISTINCT user_id) AS unique_users,
+    COUNT_IF(__END_AT IS NULL) AS active_versions,
+    COUNT_IF(__END_AT IS NOT NULL) AS historical_versions
+FROM users;
