@@ -1,7 +1,21 @@
 SELECT
     product_id,
     sku,
+    title,
+    description,
+    category,
     brand,
-    price,
-    updated_at
+    price AS current_price,
+    discount_percentage,
+    rating,
+    stock,
+    availability_status,
+    minimum_order_quantity,
+    width,
+    height,
+    depth,
+    barcode,
+    created_at,
+    updated_at,
+    _ingested_at
 FROM {{ source('silver', 'products') }}
