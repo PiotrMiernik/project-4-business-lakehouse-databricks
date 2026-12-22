@@ -19,6 +19,10 @@ clean-targets:
   - "target"
   - "dbt_packages"
 
+# Variables
+vars:
+  max_exchange_rate_age_days: 7
+
 # Model configuration
 models:
   business_lakehouse_gold:
